@@ -1,0 +1,6 @@
+﻿*
+!tp-app-k8s/
+!tp-app-k8s/**
+!.gitignore
+
+README.md

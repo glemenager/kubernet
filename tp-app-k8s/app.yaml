@@ -1,0 +1,160 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tp-app-images
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tp-app
+spec:
+  replicas: 3
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: tp-app
+  template:
+    metadata:
+      labels:
+        app: tp-app
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: tp-app
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: migrate
+          image: &image slappyslap/tp-app:v1.0.0
+          args: [migrate]
+          envFrom: &envFrom
+            - configMapRef:
+                name: tp-app-config
+          env:
+            - &dburl
+              name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tp-db-app
+                  key: uri
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources: &resources
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      containers:
+        - name: tp-app
+          image: *image
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom: *envFrom
+          env:
+            - *dburl
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tp-app-admin
+                  key: ADMIN_TOKEN
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          securityContext: *locked
+          resources: *resources
+          startupProbe:
+            httpGet: {path: /startupz, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 3
+            failureThreshold: 2
+          volumeMounts:
+            - name: images
+              mountPath: /data
+            - name: welcome
+              mountPath: /etc/tp-app
+              readOnly: true
+      volumes:
+        - name: images
+          persistentVolumeClaim:
+            claimName: tp-app-images
+        - name: welcome
+          configMap:
+            name: tp-app-welcome
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tp-app
+spec:
+  selector:
+    app: tp-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tp-app
+spec:
+  rules:
+    - host: tp-app.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: tp-app
+                port:
+                  name: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tp-app
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: tp-app
